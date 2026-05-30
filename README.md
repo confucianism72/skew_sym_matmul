@@ -13,7 +13,9 @@ framework: there is no autograd support.
   - `skew_dense`: `A_skew @ X_dense`
   - `dense_skew`: `X_dense @ A_skew`
   - `skew_skew`: `A_skew @ B_skew`
-  - `dense_pair_skew`: pack `alpha * (A @ B.T - B @ A.T) + beta * C` directly
+  - `dense_pair_skew`: pack skew `alpha * (A @ B.T - B @ A.T) + beta * C`, and
+    optional symmetric `alpha2 * (Y ** 2) + beta2 * D` with elementwise square
+- Canonical symmetric packed storage (same block layout as skew, positive transpose mirror)
 - Input/output dtypes: `fp32`, `fp16`, `bf16`
 - Internal accumulation in `fp32`
 - PyTorch dense baselines for correctness and speed comparison
@@ -70,6 +72,9 @@ state = torch.zeros(num_skew_blocks(n, block_size), block_size, block_size, devi
 
 # Fused update: alpha * (A @ B.T - B @ A.T) + beta * state
 dense_pair_skew(a, b, state, alpha=alpha, beta=beta, block_size=block_size, out=state)
+
+# Optional symmetric side state:
+# skew_out, sym_out = dense_pair_skew(..., d=sym_state, alpha2=1.0, beta2=0.99, out_sym=sym_state)
 ```
 
 Naive dense equivalent:
@@ -124,6 +129,12 @@ Example for `N=4096`, `B=32`, fp16:
 Benchmarks also report `peak MiB` during an update step. The packed Triton path
 avoids materializing dense `N x N` intermediates, which is usually the dominant
 memory win in optimizer loops.
+
+`dense_pair_skew` uses a hybrid Triton strategy. The skew-only path keeps the
+`NB x NB` one-dot grid because it exposes more GPU parallelism and the atomics are
+cheap. When a symmetric `D` state is requested, the kernel switches to a
+canonical `NB(NB+1)/2` fused grid so it can write `Y⊙Y + D` while each `Y` block
+is still in registers, avoiding an intermediate packed `Y` read/write.
 
 ## Tests
 

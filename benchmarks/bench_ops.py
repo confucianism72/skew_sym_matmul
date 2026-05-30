@@ -19,6 +19,7 @@ if str(ROOT) not in sys.path:
 from skew_matmul.baseline import (
     dense_pair_only_baseline,
     dense_pair_skew_baseline,
+    dense_pair_skew_sym_baseline,
     dense_skew_baseline,
     dense_skew_gemm_baseline,
     skew_dense_baseline,
@@ -29,6 +30,7 @@ from skew_matmul.baseline import (
 from skew_matmul.layout import (
     bytes_dense,
     bytes_skew_packed,
+    bytes_symmetric_packed,
     flops_dense_pair_skew,
     flops_dense_skew,
     flops_skew_dense,
@@ -36,7 +38,7 @@ from skew_matmul.layout import (
     unpack_skew_dense,
 )
 from skew_matmul.ops import dense_pair_skew, dense_skew, skew_dense, skew_skew
-from tests.conftest import make_random_skew_packed
+from tests.conftest import make_random_skew_packed, make_random_symmetric_packed
 
 
 @dataclass
@@ -333,15 +335,19 @@ def bench_dense_pair_skew(n: int, k: int, block_size: int, dtype: torch.dtype, w
     a = torch.randn((n, k), device=device, dtype=dtype)
     b = torch.randn((n, k), device=device, dtype=dtype)
     c = make_random_skew_packed(n, block_size, dtype, device)
+    d = make_random_symmetric_packed(n, block_size, dtype, device)
     results: list[BenchResult] = []
 
     cases = (
         ("triton", lambda: dense_pair_skew(a, b, c, alpha=0.75, beta=0.25, block_size=block_size, out_dtype=dtype, use_triton=True)),
+        ("triton_sym", lambda: dense_pair_skew(a, b, c, d=d, alpha=0.75, beta=0.25, alpha2=0.5, beta2=0.25, block_size=block_size, out_dtype=dtype, use_triton=True)),
         ("baseline", lambda: dense_pair_skew_baseline(a, b, n, block_size, c, alpha=0.75, beta=0.25, out_dtype=dtype)),
+        ("baseline_sym", lambda: dense_pair_skew_sym_baseline(a, b, n, block_size, d, c, alpha=0.75, beta=0.25, alpha2=0.5, beta2=0.25, out_dtype=dtype)),
         ("dense_only", lambda: dense_pair_only_baseline(a, b)),
     )
     dense_bytes = 2 * bytes_dense((n, k), dtype) + bytes_dense((n, n), torch.float32)
     packed_bytes = bytes_skew_packed(n, block_size, dtype)
+    sym_bytes = bytes_symmetric_packed(n, block_size, dtype)
     flops = flops_dense_pair_skew(n, k)
 
     for impl, fn in cases:
@@ -350,6 +356,10 @@ def bench_dense_pair_skew(n: int, k: int, block_size: int, dtype: torch.dtype, w
             bytes_moved = dense_bytes
         elif impl == "baseline":
             bytes_moved = dense_bytes + packed_bytes + bytes_dense((n, n), torch.float32)
+        elif impl == "baseline_sym":
+            bytes_moved = dense_bytes + packed_bytes + sym_bytes + 2 * bytes_dense((n, n), torch.float32)
+        elif impl == "triton_sym":
+            bytes_moved = dense_bytes + 2 * packed_bytes + sym_bytes
         else:
             bytes_moved = dense_bytes + 2 * packed_bytes
         _append_result(

@@ -47,6 +47,27 @@ Reconstruct dense `N x N` skew-symmetric storage from packed blocks.
 
 **Returns:** `(N, N)`
 
+### `pack_symmetric_dense(matrix, block_size, *, out_dtype=None) -> Tensor`
+
+Pack a dense `N x N` symmetric matrix into the same canonical block layout as skew
+storage (upper-triangular blocks including full diagonal blocks).
+
+| Argument | Shape / type | Notes |
+|----------|--------------|-------|
+| `matrix` | `(N, N)` | Must be square and symmetric |
+| `block_size` | `int` | Power of two; `N % block_size == 0` |
+
+**Returns:** `(num_skew_blocks(N, B), B, B)`
+
+Off-diagonal blocks store the upper block directly; the lower triangle is recovered
+with `+stored.T` during unpack.
+
+### `unpack_symmetric_dense(packed, n, block_size, *, out_dtype=None) -> Tensor`
+
+Reconstruct dense `N x N` symmetric storage from canonical packed blocks.
+
+**Returns:** `(N, N)`
+
 ## Operators
 
 ### `skew_dense(skew_packed, dense, *, block_size=None, out_dtype=None, use_triton=True) -> Tensor`
@@ -84,18 +105,30 @@ Compute `A_skew @ B_skew`.
 
 **Returns:** dense `(N, N)` result
 
-### `dense_pair_skew(a, b, c=None, *, alpha=1.0, beta=0.0, block_size=None, a_transpose=False, b_transpose=False, out=None, out_dtype=None, use_triton=True) -> Tensor`
+### `dense_pair_skew(a, b, c=None, *, d=None, alpha=1.0, beta=0.0, alpha2=1.0, beta2=0.0, block_size=None, a_transpose=False, b_transpose=False, out=None, out_sym=None, out_dtype=None, use_triton=True) -> Tensor | tuple[Tensor, Tensor]`
 
-Compute `alpha * (A @ B.T - B @ A.T) + beta * C` directly into packed skew storage.
+Compute packed skew output and optional symmetric output from `A` and `B`.
 
-Equivalent to one GEMM `M = A @ B.T` followed by `M - M.T`, without materializing
-dense `N x N` intermediates.
+**Skew output:** `alpha * (A @ B.T - B @ A.T) + beta * C`
+
+**Symmetric output (when `d` is provided):**
+`alpha2 * ((A @ B.T - B @ A.T) ** 2) + beta2 * D` with elementwise square on the
+raw skew term `Y = A @ B.T - B @ A.T`.
+
+The Triton implementation uses a hybrid strategy. When `d is None`, it keeps an
+`NB x NB` skew-only fast path: many one-dot programs expose more parallelism, and
+the two atomic contributions per off-diagonal block are cheap in practice. When
+`d` is provided, it switches to a canonical `NB(NB+1)/2` fused path: each program
+assembles one full `Y` block and writes both skew and symmetric packed outputs
+while `Y` is still in registers, avoiding an intermediate `Y` buffer and an
+extra readback pass.
 
 | Argument | Logical shape | Physical shape when transposed |
 |----------|---------------|--------------------------------|
 | `a` | `(N, K)` | `(K, N)` if `a_transpose=True` |
 | `b` | `(N, K)` | `(K, N)` if `b_transpose=True` |
-| `c` | packed `(num_blocks, B, B)` or `None` | Same layout as output |
+| `c` | packed skew or `None` | Same layout as skew output |
+| `d` | packed symmetric or `None` | Same canonical layout as skew packed storage |
 
 **Keyword arguments**
 
@@ -103,20 +136,26 @@ dense `N x N` intermediates.
 |------|---------|---------|
 | `alpha` | `1.0` | Scales the skew update term |
 | `beta` | `0.0` | Scales `C`; ignored when `C is None` |
+| `alpha2` | `1.0` | Scales `Y ** 2`; used when `d` is provided |
+| `beta2` | `0.0` | Scales `D`; ignored when `d is None` |
 | `block_size` | `32` | Block size `B` |
 | `a_transpose` | `False` | Read logical rows/cols from transposed storage |
 | `b_transpose` | `False` | Same for `B` |
-| `out` | `None` | Optional reusable output buffer; returned in-place |
+| `out` | `None` | Optional reusable skew output buffer |
+| `out_sym` | `None` | Optional reusable symmetric output; may alias `d` |
 | `out_dtype` | input dtype | Output element type |
 | `use_triton` | `True` | Use Triton on CUDA; otherwise PyTorch baseline |
 
-**Returns:** packed `(num_skew_blocks(N, B), B, B)`
+**Returns**
+
+- `d is None`: packed skew `(num_skew_blocks(N, B), B, B)`
+- `d is not None`: `(skew_packed, sym_packed)`
 
 **Errors**
 
 - `A` and `B` must have matching logical `(N, K)`
-- `C` and `out` must match packed shape for the chosen `(N, block_size)`
-- `out` must be on the same device as `A`
+- `C`, `D`, `out`, and `out_sym` must match packed shape for `(N, block_size)`
+- Output buffers must be on the same device as `A`
 
 ## Block size rules
 
@@ -152,6 +191,7 @@ by tests and benchmarks. They are not part of the public import surface in
 `skew_matmul.__init__`, but are stable enough for correctness checks:
 
 - `dense_pair_skew_baseline`
+- `dense_pair_skew_sym_baseline`
 - `dense_pair_only_baseline`
 - `skew_dense_baseline`
 - `dense_skew_baseline`

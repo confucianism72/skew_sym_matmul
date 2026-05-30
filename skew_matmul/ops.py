@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from typing import overload
+
 import torch
 
-from skew_matmul.baseline import dense_pair_skew_baseline, dense_skew_baseline, skew_dense_baseline, skew_skew_baseline
+from skew_matmul.baseline import (
+    dense_pair_skew_baseline,
+    dense_pair_skew_sym_baseline,
+    dense_skew_baseline,
+    skew_dense_baseline,
+    skew_skew_baseline,
+)
 from skew_matmul.kernels import dense_pair_skew_triton, dense_skew_triton, skew_dense_triton, skew_skew_triton
 from skew_matmul.layout import num_skew_blocks, resolve_block_size
 
@@ -39,7 +47,7 @@ def _resolve_logical_nk(
     return n_a, k_a
 
 
-def _validate_packed_skew(
+def _validate_packed_block(
     packed: torch.Tensor,
     *,
     name: str,
@@ -102,47 +110,138 @@ def skew_skew(
     return skew_skew_baseline(lhs_packed, rhs_packed, n, b, out_dtype=target)
 
 
+@overload
+def dense_pair_skew(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor | None = ...,
+    *,
+    d: None = ...,
+    alpha: float = ...,
+    beta: float = ...,
+    alpha2: float = ...,
+    beta2: float = ...,
+    block_size: int | None = ...,
+    a_transpose: bool = ...,
+    b_transpose: bool = ...,
+    out: torch.Tensor | None = ...,
+    out_sym: None = ...,
+    out_dtype: torch.dtype | None = ...,
+    use_triton: bool = ...,
+) -> torch.Tensor: ...
+
+
+@overload
+def dense_pair_skew(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor | None = ...,
+    *,
+    d: torch.Tensor,
+    alpha: float = ...,
+    beta: float = ...,
+    alpha2: float = ...,
+    beta2: float = ...,
+    block_size: int | None = ...,
+    a_transpose: bool = ...,
+    b_transpose: bool = ...,
+    out: torch.Tensor | None = ...,
+    out_sym: torch.Tensor | None = ...,
+    out_dtype: torch.dtype | None = ...,
+    use_triton: bool = ...,
+) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
 def dense_pair_skew(
     a: torch.Tensor,
     b: torch.Tensor,
     c: torch.Tensor | None = None,
     *,
+    d: torch.Tensor | None = None,
     alpha: float = 1.0,
     beta: float = 0.0,
+    alpha2: float = 1.0,
+    beta2: float = 0.0,
     block_size: int | None = None,
     a_transpose: bool = False,
     b_transpose: bool = False,
     out: torch.Tensor | None = None,
+    out_sym: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
     use_triton: bool = True,
-) -> torch.Tensor:
-    """Compute ``alpha * (A @ B.T - B @ A.T) + beta * C`` into packed skew storage."""
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Compute packed skew and optional symmetric outputs from ``A`` and ``B``.
+
+    Skew output: ``alpha * (A @ B.T - B @ A.T) + beta * C``.
+    When ``d`` is provided, also returns symmetric
+    ``alpha2 * ((A @ B.T - B @ A.T) ** 2) + beta2 * D`` with elementwise square.
+    """
     n, k = _resolve_logical_nk(a, b, a_transpose=a_transpose, b_transpose=b_transpose)
     bsize = resolve_block_size(block_size, n)
     target = out_dtype or (out.dtype if out is not None else _resolve_out_dtype(a, b, out_dtype=out_dtype))
 
     if c is not None:
-        _validate_packed_skew(c, name="C", n=n, block_size=bsize)
+        _validate_packed_block(c, name="C", n=n, block_size=bsize)
+    if d is not None:
+        _validate_packed_block(d, name="D", n=n, block_size=bsize)
+        if d.device != a.device:
+            raise ValueError("D must live on the same device as A")
     if out is not None:
-        _validate_packed_skew(out, name="out", n=n, block_size=bsize)
+        _validate_packed_block(out, name="out", n=n, block_size=bsize)
         if out.device != a.device:
             raise ValueError("out must live on the same device as A")
+    if out_sym is not None:
+        _validate_packed_block(out_sym, name="out_sym", n=n, block_size=bsize)
+        if out_sym.device != a.device:
+            raise ValueError("out_sym must live on the same device as A")
+
+    beta_eff = beta if c is not None else 0.0
+    beta2_eff = beta2 if d is not None else 0.0
 
     if use_triton and a.is_cuda:
-        return dense_pair_skew_triton(
+        result = dense_pair_skew_triton(
             a,
             b,
             n,
             k,
             bsize,
             c_packed=c,
+            d_packed=d,
             alpha=alpha,
-            beta=beta if c is not None else 0.0,
+            beta=beta_eff,
+            alpha2=alpha2,
+            beta2=beta2_eff,
             a_transpose=a_transpose,
             b_transpose=b_transpose,
             out=out,
+            out_sym=out_sym,
             out_dtype=target,
         )
+        return result
+
+    if d is not None:
+        skew, sym = dense_pair_skew_sym_baseline(
+            a,
+            b,
+            n,
+            bsize,
+            d,
+            c,
+            alpha=alpha,
+            beta=beta_eff,
+            alpha2=alpha2,
+            beta2=beta2_eff,
+            a_transpose=a_transpose,
+            b_transpose=b_transpose,
+            out_dtype=target,
+        )
+        if out is not None:
+            out.copy_(skew)
+            skew = out
+        if out_sym is not None:
+            out_sym.copy_(sym)
+            sym = out_sym
+        return skew, sym
 
     result = dense_pair_skew_baseline(
         a,
@@ -151,7 +250,7 @@ def dense_pair_skew(
         bsize,
         c,
         alpha=alpha,
-        beta=beta if c is not None else 0.0,
+        beta=beta_eff,
         a_transpose=a_transpose,
         b_transpose=b_transpose,
         out_dtype=target,

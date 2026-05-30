@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 import torch
 
@@ -85,6 +86,79 @@ def unpack_skew_dense(
     return dense
 
 
+def pack_symmetric_dense(
+    matrix: torch.Tensor,
+    block_size: int,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Pack a dense ``N x N`` symmetric matrix into canonical block storage."""
+    if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        raise ValueError("matrix must be square")
+    n = matrix.shape[0]
+    nb = num_block_rows(n, block_size)
+    dtype = out_dtype or matrix.dtype
+    packed = torch.zeros((num_skew_blocks(n, block_size), block_size, block_size), dtype=dtype, device=matrix.device)
+
+    for bi in range(nb):
+        rs, re = bi * block_size, (bi + 1) * block_size
+        for bj in range(bi, nb):
+            cs, ce = bj * block_size, (bj + 1) * block_size
+            block = matrix[rs:re, cs:ce].to(dtype)
+            idx = skew_block_offset(bi, bj, nb)
+            packed[idx] = block
+    return packed
+
+
+def unpack_symmetric_dense(
+    packed: torch.Tensor,
+    n: int,
+    block_size: int,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Reconstruct a dense ``N x N`` symmetric matrix from canonical block storage."""
+    nb = num_block_rows(n, block_size)
+    expected = num_skew_blocks(n, block_size)
+    if packed.shape != (expected, block_size, block_size):
+        raise ValueError(f"expected packed shape {(expected, block_size, block_size)}, got {tuple(packed.shape)}")
+    dtype = out_dtype or packed.dtype
+    dense = torch.zeros((n, n), dtype=dtype, device=packed.device)
+
+    for bi in range(nb):
+        rs, re = bi * block_size, (bi + 1) * block_size
+        for bj in range(bi, nb):
+            cs, ce = bj * block_size, (bj + 1) * block_size
+            stored = packed[skew_block_offset(bi, bj, nb)].to(dtype)
+            dense[rs:re, cs:ce] = stored
+            if bi != bj:
+                dense[cs:ce, rs:re] = stored.transpose(-1, -2)
+    return dense
+
+
+@lru_cache(maxsize=None)
+def canonical_block_coords(nb: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Upper-triangular block coordinates ``(bi, bj)`` with ``bi <= bj``."""
+    if nb < 0:
+        raise ValueError(f"nb must be non-negative, got {nb}")
+    bis: list[int] = []
+    bjs: list[int] = []
+    for bi in range(nb):
+        for bj in range(bi, nb):
+            bis.append(bi)
+            bjs.append(bj)
+    return tuple(bis), tuple(bjs)
+
+
+def canonical_block_coords_tensors(nb: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Device tensors of canonical block coordinates for Triton kernels."""
+    bis, bjs = canonical_block_coords(nb)
+    return (
+        torch.tensor(bis, device=device, dtype=torch.int32),
+        torch.tensor(bjs, device=device, dtype=torch.int32),
+    )
+
+
 def resolve_block_size(block_size: int | None, n: int, default: int = 32) -> int:
     if block_size is None:
         block_size = default
@@ -120,6 +194,10 @@ def flops_dense_pair_skew(n: int, k: int) -> float:
 
 def bytes_skew_packed(n: int, block_size: int, dtype: torch.dtype) -> int:
     return num_skew_blocks(n, block_size) * block_size * block_size * dtype.itemsize
+
+
+def bytes_symmetric_packed(n: int, block_size: int, dtype: torch.dtype) -> int:
+    return bytes_skew_packed(n, block_size, dtype)
 
 
 def bytes_dense(shape: tuple[int, ...], dtype: torch.dtype) -> int:

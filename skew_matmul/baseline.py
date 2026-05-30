@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import torch
 
-from skew_matmul.layout import pack_skew_dense, unpack_skew_dense
+from skew_matmul.layout import pack_skew_dense, pack_symmetric_dense, unpack_skew_dense, unpack_symmetric_dense
 
 
 def _accumulate_fp32(result: torch.Tensor, out_dtype: torch.dtype | None) -> torch.Tensor:
@@ -63,6 +63,35 @@ def dense_pair_skew_baseline(
         result = result + beta * c_dense
     target = out_dtype or a.dtype
     return pack_skew_dense(result, block_size, out_dtype=target)
+
+
+def dense_pair_skew_sym_baseline(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    n: int,
+    block_size: int,
+    d_packed: torch.Tensor,
+    c_packed: torch.Tensor | None = None,
+    *,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    alpha2: float = 1.0,
+    beta2: float = 0.0,
+    a_transpose: bool = False,
+    b_transpose: bool = False,
+    out_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return packed skew and symmetric outputs for ``dense_pair_skew`` with ``D``."""
+    y_raw = _dense_pair_f(a, b, a_transpose=a_transpose, b_transpose=b_transpose)
+    skew_dense = alpha * y_raw
+    if c_packed is not None:
+        skew_dense = skew_dense + beta * unpack_skew_dense(c_packed, n, block_size, out_dtype=torch.float32)
+    sym_dense = alpha2 * (y_raw * y_raw) + beta2 * unpack_symmetric_dense(d_packed, n, block_size, out_dtype=torch.float32)
+    target = out_dtype or a.dtype
+    return (
+        pack_skew_dense(skew_dense, block_size, out_dtype=target),
+        pack_symmetric_dense(sym_dense, block_size, out_dtype=target),
+    )
 
 
 def skew_dense_gemm_baseline(
