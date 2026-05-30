@@ -4,13 +4,64 @@ from __future__ import annotations
 
 import torch
 
-from skew_matmul.layout import unpack_skew_dense
+from skew_matmul.layout import pack_skew_dense, unpack_skew_dense
 
 
 def _accumulate_fp32(result: torch.Tensor, out_dtype: torch.dtype | None) -> torch.Tensor:
     if out_dtype is None:
         return result
     return result.to(out_dtype)
+
+
+def _as_logical_dense(matrix: torch.Tensor, transposed: bool) -> torch.Tensor:
+    if transposed:
+        return matrix.transpose(-1, -2)
+    return matrix
+
+
+def _dense_pair_f(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    a_transpose: bool,
+    b_transpose: bool,
+) -> torch.Tensor:
+    a_logical = _as_logical_dense(a, a_transpose).to(torch.float32)
+    b_logical = _as_logical_dense(b, b_transpose).to(torch.float32)
+    return a_logical @ b_logical.transpose(-1, -2) - b_logical @ a_logical.transpose(-1, -2)
+
+
+def dense_pair_only_baseline(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    a_transpose: bool = False,
+    b_transpose: bool = False,
+) -> torch.Tensor:
+    """Compute dense ``A @ B.T - B @ A.T`` without packing."""
+    return _dense_pair_f(a, b, a_transpose=a_transpose, b_transpose=b_transpose)
+
+
+def dense_pair_skew_baseline(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    n: int,
+    block_size: int,
+    c_packed: torch.Tensor | None = None,
+    *,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    a_transpose: bool = False,
+    b_transpose: bool = False,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Pack ``alpha * (A @ B.T - B @ A.T) + beta * C`` into canonical skew storage."""
+    result = alpha * _dense_pair_f(a, b, a_transpose=a_transpose, b_transpose=b_transpose)
+    if c_packed is not None:
+        c_dense = unpack_skew_dense(c_packed, n, block_size, out_dtype=torch.float32)
+        result = result + beta * c_dense
+    target = out_dtype or a.dtype
+    return pack_skew_dense(result, block_size, out_dtype=target)
 
 
 def skew_dense_gemm_baseline(

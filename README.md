@@ -9,6 +9,7 @@ Block-compressed skew-symmetric matrix multiplication implemented with Triton.
   - `skew_dense`: `A_skew @ X_dense`
   - `dense_skew`: `X_dense @ A_skew`
   - `skew_skew`: `A_skew @ B_skew`
+- `dense_pair_skew`: pack `alpha * (A @ B.T - B @ A.T) + beta * C` directly into skew storage
 - Input/output dtypes: `fp32`, `fp16`, `bf16`
 - Internal accumulation in `fp32`
 - PyTorch dense baselines for correctness and speed comparison
@@ -41,7 +42,7 @@ pip install -e ".[dev]"
 
 ```python
 import torch
-from skew_matmul import pack_skew_dense, skew_dense
+from skew_matmul import dense_pair_skew, pack_skew_dense, skew_dense
 
 n, b, k = 512, 32, 512
 dense_skew = torch.randn(n, n, device="cuda")
@@ -49,7 +50,15 @@ dense_skew = dense_skew - dense_skew.T
 packed = pack_skew_dense(dense_skew, b)
 x = torch.randn(n, k, device="cuda", dtype=torch.float16)
 y = skew_dense(packed, x, block_size=b, out_dtype=torch.float16)
+
+a = torch.randn(n, k, device="cuda", dtype=torch.float16)
+b_mat = torch.randn(n, k, device="cuda", dtype=torch.float16)
+out = dense_pair_skew(a, b_mat, block_size=b, out_dtype=torch.float16)
 ```
+
+`dense_pair_skew` accepts logical `(N, K)` inputs. Set `a_transpose=True` or `b_transpose=True`
+when the physical tensor is stored as `(K, N)`. Optional packed `C`, `alpha`, `beta`, and `out`
+let you fuse accumulation and reuse output memory in place.
 
 ## Tests
 
@@ -61,6 +70,7 @@ pytest -q
 
 ```bash
 python benchmarks/bench_ops.py --op all --n 256 512 1024 --block-size 32 64 --dtype fp16
+python benchmarks/bench_ops.py --op dense_pair_skew --n 512 --k 512 --block-size 32 --dtype fp16
 python benchmarks/bench_ops.py --op skew_dense --n 4096 --k 4096 --block-size 64 --dtype fp16 --csv profiles/bench.csv
 ```
 

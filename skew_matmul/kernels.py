@@ -210,6 +210,132 @@ def skew_skew_kernel(
     )
 
 
+@triton.jit
+def dense_pair_skew_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    out_ptr,
+    n,
+    k,
+    nb,
+    alpha,
+    beta,
+    stride_a_row,
+    stride_a_col,
+    stride_b_row,
+    stride_b_col,
+    stride_c_block,
+    stride_c_row,
+    stride_c_col,
+    stride_out_block,
+    stride_out_row,
+    stride_out_col,
+    A_TRANSPOSE: tl.constexpr,
+    B_TRANSPOSE: tl.constexpr,
+    HAS_C: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    bi = tl.program_id(0)
+    bj = tl.program_id(1)
+    if bi > bj:
+        return
+
+    row_base = bi * BLOCK_B
+    col_base = bj * BLOCK_B
+
+    rel_m = tl.arange(0, BLOCK_B)
+    rel_n = tl.arange(0, BLOCK_B)
+    row_abs = row_base + rel_m
+    col_abs = col_base + rel_n
+    mask_m = row_abs < n
+    mask_n = col_abs < n
+
+    acc = tl.zeros((BLOCK_B, BLOCK_B), dtype=tl.float32)
+
+    for kk in range(0, k, BLOCK_K):
+        offs_k = kk + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < k
+
+        if A_TRANSPOSE:
+            a = tl.load(
+                a_ptr + row_abs[:, None] * stride_a_col + offs_k[None, :] * stride_a_row,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            a = tl.load(
+                a_ptr + row_abs[:, None] * stride_a_row + offs_k[None, :] * stride_a_col,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+        if B_TRANSPOSE:
+            bt = tl.load(
+                b_ptr + offs_k[:, None] * stride_b_row + col_abs[None, :] * stride_b_col,
+                mask=mask_k[:, None] & mask_n[None, :],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            bt = tl.load(
+                b_ptr + col_abs[None, :] * stride_b_row + offs_k[:, None] * stride_b_col,
+                mask=mask_n[None, :] & mask_k[:, None],
+                other=0.0,
+            ).to(tl.float32)
+
+        acc += tl.dot(a, bt, allow_tf32=False)
+
+        if B_TRANSPOSE:
+            b = tl.load(
+                b_ptr + row_abs[:, None] * stride_b_col + offs_k[None, :] * stride_b_row,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            b = tl.load(
+                b_ptr + row_abs[:, None] * stride_b_row + offs_k[None, :] * stride_b_col,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+        if A_TRANSPOSE:
+            at = tl.load(
+                a_ptr + col_abs[None, :] * stride_a_col + offs_k[:, None] * stride_a_row,
+                mask=mask_n[None, :] & mask_k[:, None],
+                other=0.0,
+            ).to(tl.float32)
+        else:
+            at = tl.load(
+                a_ptr + col_abs[None, :] * stride_a_row + offs_k[:, None] * stride_a_col,
+                mask=mask_n[None, :] & mask_k[:, None],
+                other=0.0,
+            ).to(tl.float32)
+
+        acc -= tl.dot(b, at, allow_tf32=False)
+
+    if bi == bj:
+        diag = rel_m[:, None] == rel_n[None, :]
+        acc = tl.where(diag, 0.0, acc)
+
+    if HAS_C:
+        idx = _skew_block_offset(bi, bj, nb)
+        c_base = c_ptr + idx * stride_c_block
+        c_block = tl.load(
+            c_base + rel_m[:, None] * stride_c_row + rel_n[None, :] * stride_c_col,
+        ).to(tl.float32)
+        acc = alpha * acc + beta * c_block
+    else:
+        acc = alpha * acc
+
+    idx_out = _skew_block_offset(bi, bj, nb)
+    out_base = out_ptr + idx_out * stride_out_block
+    tl.store(
+        out_base + rel_m[:, None] * stride_out_row + rel_n[None, :] * stride_out_col,
+        acc,
+    )
+
+
 def _launch_tile(n_dim: int, tile: int) -> int:
     return triton.cdiv(n_dim, tile)
 
@@ -326,3 +452,71 @@ def skew_skew_triton(
         num_warps=8,
     )
     return _cast_output(out, out_dtype or lhs_packed.dtype)
+
+
+def dense_pair_skew_triton(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    n: int,
+    k: int,
+    block_size: int,
+    c_packed: torch.Tensor | None = None,
+    *,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    a_transpose: bool = False,
+    b_transpose: bool = False,
+    out: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    from skew_matmul.layout import num_skew_blocks
+
+    nb = n // block_size
+    tile = tile_size_for_block(block_size)
+    target = out_dtype or (out.dtype if out is not None else a.dtype)
+    expected = (num_skew_blocks(n, block_size), block_size, block_size)
+
+    if out is None:
+        work = torch.empty(expected, device=a.device, dtype=torch.float32)
+    else:
+        if tuple(out.shape) != expected:
+            raise ValueError(f"expected out shape {expected}, got {tuple(out.shape)}")
+        work = out if out.dtype == torch.float32 else torch.empty(expected, device=a.device, dtype=torch.float32)
+
+    c_arg = c_packed if c_packed is not None else a
+    grid = (nb, nb)
+    dense_pair_skew_kernel[grid](
+        a,
+        b,
+        c_arg,
+        work,
+        n,
+        k,
+        nb,
+        alpha,
+        beta,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        c_arg.stride(0) if c_packed is not None else 0,
+        c_arg.stride(1) if c_packed is not None else 0,
+        c_arg.stride(2) if c_packed is not None else 0,
+        work.stride(0),
+        work.stride(1),
+        work.stride(2),
+        A_TRANSPOSE=a_transpose,
+        B_TRANSPOSE=b_transpose,
+        HAS_C=c_packed is not None,
+        BLOCK_B=block_size,
+        BLOCK_K=tile,
+        num_warps=4 if block_size <= 32 else 8,
+    )
+
+    if out is None:
+        return _cast_output(work, target)
+    if work is not out:
+        out.copy_(_cast_output(work, target))
+    elif target != torch.float32:
+        out.copy_(_cast_output(work, target))
+    return out

@@ -17,6 +17,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from skew_matmul.baseline import (
+    dense_pair_only_baseline,
+    dense_pair_skew_baseline,
     dense_skew_baseline,
     dense_skew_gemm_baseline,
     skew_dense_baseline,
@@ -27,12 +29,13 @@ from skew_matmul.baseline import (
 from skew_matmul.layout import (
     bytes_dense,
     bytes_skew_packed,
+    flops_dense_pair_skew,
     flops_dense_skew,
     flops_skew_dense,
     flops_skew_skew,
     unpack_skew_dense,
 )
-from skew_matmul.ops import dense_skew, skew_dense, skew_skew
+from skew_matmul.ops import dense_pair_skew, dense_skew, skew_dense, skew_skew
 from tests.conftest import make_random_skew_packed
 
 
@@ -325,6 +328,46 @@ def bench_skew_skew(n: int, block_size: int, dtype: torch.dtype, warmup: int, it
     return results
 
 
+def bench_dense_pair_skew(n: int, k: int, block_size: int, dtype: torch.dtype, warmup: int, iters: int) -> list[BenchResult]:
+    device = torch.device("cuda")
+    a = torch.randn((n, k), device=device, dtype=dtype)
+    b = torch.randn((n, k), device=device, dtype=dtype)
+    c = make_random_skew_packed(n, block_size, dtype, device)
+    results: list[BenchResult] = []
+
+    cases = (
+        ("triton", lambda: dense_pair_skew(a, b, c, alpha=0.75, beta=0.25, block_size=block_size, out_dtype=dtype, use_triton=True)),
+        ("baseline", lambda: dense_pair_skew_baseline(a, b, n, block_size, c, alpha=0.75, beta=0.25, out_dtype=dtype)),
+        ("dense_only", lambda: dense_pair_only_baseline(a, b)),
+    )
+    dense_bytes = 2 * bytes_dense((n, k), dtype) + bytes_dense((n, n), torch.float32)
+    packed_bytes = bytes_skew_packed(n, block_size, dtype)
+    flops = flops_dense_pair_skew(n, k)
+
+    for impl, fn in cases:
+        latency, peak_mem_mib = _time_and_peak_fn(fn, warmup, iters, device)
+        if impl == "dense_only":
+            bytes_moved = dense_bytes
+        elif impl == "baseline":
+            bytes_moved = dense_bytes + packed_bytes + bytes_dense((n, n), torch.float32)
+        else:
+            bytes_moved = dense_bytes + 2 * packed_bytes
+        _append_result(
+            results,
+            op="dense_pair_skew",
+            n=n,
+            k=k,
+            block_size=block_size,
+            dtype=dtype,
+            impl=impl,
+            latency_ms=latency,
+            peak_mem_mib=peak_mem_mib,
+            flops=flops,
+            bytes_moved=bytes_moved,
+        )
+    return results
+
+
 def print_results(results: list[BenchResult]) -> None:
     header = f"{'op':12} {'N':>6} {'K':>6} {'B':>4} {'dtype':>7} {'impl':>10} {'ms':>10} {'peak MiB':>10} {'TFLOP/s':>10} {'GB/s':>10} {'speedup':>8}"
     print(header)
@@ -365,7 +408,7 @@ def write_csv(path: Path, results: list[BenchResult]) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--op", choices=["skew_dense", "dense_skew", "skew_skew", "all"], default="all")
+    parser.add_argument("--op", choices=["skew_dense", "dense_skew", "skew_skew", "dense_pair_skew", "all"], default="all")
     parser.add_argument("--n", type=int, nargs="+", default=[256, 512, 1024])
     parser.add_argument("--k", type=int, default=None, help="Inner/outer dense dimension; defaults to N")
     parser.add_argument("--m", type=int, default=None, help="Rows for dense_skew; defaults to N")
@@ -397,6 +440,8 @@ def main() -> None:
                     results.extend(bench_dense_skew(m, n, block_size, dtype, args.warmup, args.iters))
                 if args.op in ("skew_skew", "all"):
                     results.extend(bench_skew_skew(n, block_size, dtype, args.warmup, args.iters))
+                if args.op in ("dense_pair_skew", "all"):
+                    results.extend(bench_dense_pair_skew(n, k, block_size, dtype, args.warmup, args.iters))
 
     print_results(results)
     if args.csv:

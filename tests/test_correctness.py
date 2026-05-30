@@ -3,9 +3,9 @@ from __future__ import annotations
 import pytest
 import torch
 
-from skew_matmul import dense_skew, pack_skew_dense, skew_dense, skew_skew, unpack_skew_dense
+from skew_matmul import dense_pair_skew, dense_skew, pack_skew_dense, skew_dense, skew_skew, unpack_skew_dense
 from skew_matmul.layout import num_block_rows, skew_block_offset
-from skew_matmul.baseline import dense_skew_baseline, skew_dense_baseline, skew_skew_baseline
+from skew_matmul.baseline import dense_pair_skew_baseline, dense_skew_baseline, skew_dense_baseline, skew_skew_baseline
 from tests.conftest import make_random_skew_dense, make_random_skew_packed, tolerance_for
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -75,3 +75,116 @@ def test_skew_skew_correctness(n: int, block_size: int, dtype: torch.dtype) -> N
     out = skew_skew(lhs, rhs, n=n, block_size=block_size, out_dtype=dtype, use_triton=True)
     rtol, atol = tolerance_for(dtype)
     torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+
+def _make_logical_pair(
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    *,
+    a_transpose: bool,
+    b_transpose: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(123)
+    a_logical = torch.randn((n, k), device="cuda", dtype=dtype, generator=gen)
+    b_logical = torch.randn((n, k), device="cuda", dtype=dtype, generator=gen)
+    a = a_logical.transpose(0, 1).contiguous() if a_transpose else a_logical
+    b = b_logical.transpose(0, 1).contiguous() if b_transpose else b_logical
+    return a, b
+
+
+@pytest.mark.parametrize("n,k,block_size", [(64, 32, 16), (128, 96, 32), (256, 64, 32)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("a_transpose,b_transpose", [(False, False), (False, True), (True, False), (True, True)])
+def test_dense_pair_skew_correctness(
+    n: int,
+    k: int,
+    block_size: int,
+    dtype: torch.dtype,
+    a_transpose: bool,
+    b_transpose: bool,
+) -> None:
+    a, b = _make_logical_pair(n, k, dtype, a_transpose=a_transpose, b_transpose=b_transpose)
+    ref = dense_pair_skew_baseline(
+        a,
+        b,
+        n,
+        block_size,
+        out_dtype=dtype,
+        a_transpose=a_transpose,
+        b_transpose=b_transpose,
+    )
+    out = dense_pair_skew(
+        a,
+        b,
+        block_size=block_size,
+        out_dtype=dtype,
+        a_transpose=a_transpose,
+        b_transpose=b_transpose,
+        use_triton=True,
+    )
+    rtol, atol = tolerance_for(dtype)
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("n,k,block_size", [(64, 32, 16), (128, 96, 32)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_dense_pair_skew_with_c(n: int, k: int, block_size: int, dtype: torch.dtype) -> None:
+    a, b = _make_logical_pair(n, k, dtype, a_transpose=False, b_transpose=False)
+    c = make_random_skew_packed(n, block_size, dtype, "cuda")
+    alpha, beta = 0.75, 0.25
+    ref = dense_pair_skew_baseline(a, b, n, block_size, c, alpha=alpha, beta=beta, out_dtype=dtype)
+    out = dense_pair_skew(
+        a,
+        b,
+        c,
+        alpha=alpha,
+        beta=beta,
+        block_size=block_size,
+        out_dtype=dtype,
+        use_triton=True,
+    )
+    rtol, atol = tolerance_for(dtype)
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_dense_pair_skew_out_reuse(dtype: torch.dtype) -> None:
+    n, k, block_size = 128, 64, 32
+    a, b = _make_logical_pair(n, k, dtype, a_transpose=False, b_transpose=True)
+    out = torch.empty(
+        (num_block_rows(n, block_size) * (num_block_rows(n, block_size) + 1) // 2, block_size, block_size),
+        device="cuda",
+        dtype=dtype,
+    )
+    out.fill_(1.0)
+    result = dense_pair_skew(
+        a,
+        b,
+        block_size=block_size,
+        b_transpose=True,
+        out=out,
+        out_dtype=dtype,
+        use_triton=True,
+    )
+    assert result is out
+    ref = dense_pair_skew_baseline(a, b, n, block_size, out_dtype=dtype, b_transpose=True)
+    rtol, atol = tolerance_for(dtype)
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+
+def test_dense_pair_skew_diagonal_blocks_are_full_skew() -> None:
+    n, k, block_size, dtype = 128, 96, 32, torch.float16
+    a, b = _make_logical_pair(n, k, dtype, a_transpose=True, b_transpose=False)
+    ref = dense_pair_skew_baseline(a, b, n, block_size, out_dtype=dtype, a_transpose=True)
+    packed = dense_pair_skew(a, b, block_size=block_size, a_transpose=True, out_dtype=dtype, use_triton=True)
+    ref_dense = unpack_skew_dense(ref, n, block_size, out_dtype=torch.float32)
+    out_dense = unpack_skew_dense(packed, n, block_size, out_dtype=torch.float32)
+    nb = num_block_rows(n, block_size)
+    for bi in range(nb):
+        rs, re = bi * block_size, (bi + 1) * block_size
+        expected = ref_dense[rs:re, rs:re]
+        idx = skew_block_offset(bi, bi, nb)
+        torch.testing.assert_close(packed[idx].to(torch.float32), expected, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(out_dense[rs:re, rs:re], expected, rtol=1e-3, atol=1e-3)
