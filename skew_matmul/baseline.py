@@ -13,6 +13,38 @@ def _accumulate_fp32(result: torch.Tensor, out_dtype: torch.dtype | None) -> tor
     return result.to(out_dtype)
 
 
+def skew_dense_gemm_baseline(
+    skew_dense: torch.Tensor,
+    dense: torch.Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Matmul-only baseline using a pre-unpacked dense skew matrix."""
+    x = dense.to(torch.float32)
+    return _accumulate_fp32(skew_dense @ x, out_dtype or dense.dtype)
+
+
+def dense_skew_gemm_baseline(
+    dense: torch.Tensor,
+    skew_dense: torch.Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Matmul-only baseline using a pre-unpacked dense skew matrix."""
+    x = dense.to(torch.float32)
+    return _accumulate_fp32(x @ skew_dense, out_dtype or dense.dtype)
+
+
+def skew_skew_gemm_baseline(
+    lhs_dense: torch.Tensor,
+    rhs_dense: torch.Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Matmul-only baseline using pre-unpacked dense skew matrices."""
+    return _accumulate_fp32(lhs_dense @ rhs_dense, out_dtype or lhs_dense.dtype)
+
+
 def skew_dense_baseline(
     skew_packed: torch.Tensor,
     dense: torch.Tensor,

@@ -64,7 +64,19 @@ python benchmarks/bench_ops.py --op all --n 256 512 1024 --block-size 32 64 --dt
 python benchmarks/bench_ops.py --op skew_dense --n 4096 --k 4096 --block-size 64 --dtype fp16 --csv profiles/bench.csv
 ```
 
-The benchmark compares Triton kernels against dense PyTorch baselines that unpack the compressed skew matrix first.
+The benchmark compares Triton kernels against three PyTorch reference paths:
+
+- `baseline`: unpack compressed skew storage to dense `N x N`, then matmul
+- `unpack`: unpack only (measures materialization overhead)
+- `gemm`: matmul only with a pre-unpacked dense skew matrix (cuBLAS upper bound)
+
+Example:
+
+```bash
+python benchmarks/bench_ops.py --op skew_dense --n 512 --block-size 32 --dtype fp16
+```
+
+`speedup` is reported for `triton` vs full `baseline`, and for `gemm` vs full `baseline`.
 
 ## Profiling with Nsight Compute
 
