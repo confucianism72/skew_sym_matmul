@@ -52,8 +52,6 @@ def pack_skew_dense(
         for bj in range(bi, nb):
             cs, ce = bj * block_size, (bj + 1) * block_size
             block = matrix[rs:re, cs:ce].to(dtype)
-            if bi == bj:
-                block = torch.triu(block, diagonal=1)
             idx = skew_block_offset(bi, bj, nb)
             packed[idx] = block
     return packed
@@ -80,11 +78,10 @@ def unpack_skew_dense(
             cs, ce = bj * block_size, (bj + 1) * block_size
             stored = packed[skew_block_offset(bi, bj, nb)].to(dtype)
             if bi == bj:
-                block = stored - stored.transpose(-1, -2)
+                dense[rs:re, cs:ce] = stored
             else:
-                block = stored
+                dense[rs:re, cs:ce] = stored
                 dense[cs:ce, rs:re] = -stored.transpose(-1, -2)
-            dense[rs:re, cs:ce] = block
     return dense
 
 

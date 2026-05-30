@@ -23,7 +23,7 @@ offset(bi, bj) = bi * NB - bi * (bi - 1) // 2 + (bj - bi)
 ```
 
 - Off-diagonal block `(bi, bj)`: stored directly; lower block is `-stored.T`
-- Diagonal block `(bi, bi)`: store strict upper triangle; dense block is `stored - stored.T`
+- Diagonal block `(bi, bi)`: store the full skew-symmetric `B x B` block with zero diagonal
 
 Packed tensor shape:
 

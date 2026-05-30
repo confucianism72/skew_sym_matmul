@@ -61,7 +61,7 @@ def skew_dense_kernel(
             trans = tl.load(
                 base + offs_k[None, :] * stride_skew_row + offs_m[:, None] * stride_skew_col,
             )
-            a = tl.where(bi > bj, -trans, tl.where(bi == bj, direct - trans, direct))
+            a = tl.where(bi > bj, -trans, direct)
 
             dense_row = bj * BLOCK_B + offs_k
             b = tl.load(
@@ -131,7 +131,7 @@ def dense_skew_kernel(
         trans = tl.load(
             base + rel_n[None, :] * stride_skew_row + offs_k[:, None] * stride_skew_col,
         )
-        b = tl.where(bj > bk, -trans, tl.where(bj == bk, direct - trans, direct))
+        b = tl.where(bj > bk, -trans, direct)
 
         acc += tl.dot(a, b.to(tl.float32), allow_tf32=False)
 
@@ -187,7 +187,7 @@ def skew_skew_kernel(
         trans_l = tl.load(
             base_l + offs_k[None, :] * stride_lhs_row + rel_m[:, None] * stride_lhs_col,
         )
-        a = tl.where(bi > bj, -trans_l, tl.where(bi == bj, direct_l - trans_l, direct_l))
+        a = tl.where(bi > bj, -trans_l, direct_l)
 
         lo_r = min(bj, bk)
         hi_r = max(bj, bk)
@@ -199,7 +199,7 @@ def skew_skew_kernel(
         trans_r = tl.load(
             base_r + rel_n[None, :] * stride_rhs_row + offs_k[:, None] * stride_rhs_col,
         )
-        b = tl.where(bj > bk, -trans_r, tl.where(bj == bk, direct_r - trans_r, direct_r))
+        b = tl.where(bj > bk, -trans_r, direct_r)
 
         acc += tl.dot(a.to(tl.float32), b.to(tl.float32), allow_tf32=False)
 
