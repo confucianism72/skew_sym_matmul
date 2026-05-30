@@ -45,6 +45,7 @@ class BenchResult:
     dtype: str
     impl: str
     latency_ms: float
+    peak_mem_mib: float
     tflops: float
     gbps: float
 
@@ -62,16 +63,21 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-def _time_fn(fn, warmup: int, iters: int, device: torch.device) -> float:
+def _time_and_peak_fn(fn, warmup: int, iters: int, device: torch.device) -> tuple[float, float]:
+    torch.cuda.empty_cache()
+    _sync(device)
     for _ in range(warmup):
         fn()
     _sync(device)
+
+    torch.cuda.reset_peak_memory_stats(device)
     start = time.perf_counter()
     for _ in range(iters):
         fn()
     _sync(device)
     elapsed = time.perf_counter() - start
-    return elapsed / iters * 1e3
+    peak_mem_mib = torch.cuda.max_memory_allocated(device) / 1024**2
+    return elapsed / iters * 1e3, peak_mem_mib
 
 
 def _append_result(
@@ -84,13 +90,14 @@ def _append_result(
     dtype: torch.dtype,
     impl: str,
     latency_ms: float,
+    peak_mem_mib: float,
     flops: float,
     bytes_moved: int,
 ) -> None:
     tflops = flops / latency_ms / 1e9 if flops > 0 else 0.0
     gbps = bytes_moved / latency_ms / 1e6 if bytes_moved > 0 else 0.0
     results.append(
-        BenchResult(op, n, k, block_size, _dtype_label(dtype), impl, latency_ms, tflops, gbps)
+        BenchResult(op, n, k, block_size, _dtype_label(dtype), impl, latency_ms, peak_mem_mib, tflops, gbps)
     )
 
 
@@ -104,20 +111,18 @@ def bench_skew_dense(n: int, k: int, block_size: int, dtype: torch.dtype, warmup
     device = torch.device("cuda")
     skew = make_random_skew_packed(n, block_size, dtype, device)
     dense = torch.randn((n, k), device=device, dtype=dtype)
-    skew_unpacked = unpack_skew_dense(skew, n, block_size, out_dtype=torch.float32)
     results: list[BenchResult] = []
 
     cases = (
         ("triton", lambda: skew_dense(skew, dense, block_size=block_size, out_dtype=dtype, use_triton=True)),
         ("baseline", lambda: skew_dense_baseline(skew, dense, n, block_size, out_dtype=dtype)),
         ("unpack", lambda: unpack_skew_dense(skew, n, block_size, out_dtype=torch.float32)),
-        ("gemm", lambda: skew_dense_gemm_baseline(skew_unpacked, dense, out_dtype=dtype)),
     )
     matmul_bytes = bytes_dense((n, n), torch.float32) + bytes_dense((n, k), dtype) + bytes_dense((n, k), torch.float32)
     flops = flops_skew_dense(n, k)
 
     for impl, fn in cases:
-        latency = _time_fn(fn, warmup, iters, device)
+        latency, peak_mem_mib = _time_and_peak_fn(fn, warmup, iters, device)
         if impl == "unpack":
             _append_result(
                 results,
@@ -128,6 +133,7 @@ def bench_skew_dense(n: int, k: int, block_size: int, dtype: torch.dtype, warmup
                 dtype=dtype,
                 impl=impl,
                 latency_ms=latency,
+                peak_mem_mib=peak_mem_mib,
                 flops=0.0,
                 bytes_moved=_unpack_bytes(n, block_size, dtype),
             )
@@ -141,12 +147,34 @@ def bench_skew_dense(n: int, k: int, block_size: int, dtype: torch.dtype, warmup
                 dtype=dtype,
                 impl=impl,
                 latency_ms=latency,
+                peak_mem_mib=peak_mem_mib,
                 flops=flops,
                 bytes_moved=matmul_bytes if impl == "gemm" else (
                     _unpack_bytes(n, block_size, dtype) + matmul_bytes if impl == "baseline" else
                     bytes_skew_packed(n, block_size, dtype) + matmul_bytes
                 ),
             )
+    skew_unpacked = unpack_skew_dense(skew, n, block_size, out_dtype=torch.float32)
+    latency, peak_mem_mib = _time_and_peak_fn(
+        lambda: skew_dense_gemm_baseline(skew_unpacked, dense, out_dtype=dtype),
+        warmup,
+        iters,
+        device,
+    )
+    _append_result(
+        results,
+        op="skew_dense",
+        n=n,
+        k=k,
+        block_size=block_size,
+        dtype=dtype,
+        impl="gemm",
+        latency_ms=latency,
+        peak_mem_mib=peak_mem_mib,
+        flops=flops,
+        bytes_moved=matmul_bytes,
+    )
+    del skew_unpacked
     return results
 
 
@@ -154,20 +182,18 @@ def bench_dense_skew(m: int, n: int, block_size: int, dtype: torch.dtype, warmup
     device = torch.device("cuda")
     skew = make_random_skew_packed(n, block_size, dtype, device)
     dense = torch.randn((m, n), device=device, dtype=dtype)
-    skew_unpacked = unpack_skew_dense(skew, n, block_size, out_dtype=torch.float32)
     results: list[BenchResult] = []
 
     cases = (
         ("triton", lambda: dense_skew(dense, skew, block_size=block_size, out_dtype=dtype, use_triton=True)),
         ("baseline", lambda: dense_skew_baseline(dense, skew, n, block_size, out_dtype=dtype)),
         ("unpack", lambda: unpack_skew_dense(skew, n, block_size, out_dtype=torch.float32)),
-        ("gemm", lambda: dense_skew_gemm_baseline(dense, skew_unpacked, out_dtype=dtype)),
     )
     matmul_bytes = bytes_dense((m, n), dtype) + bytes_dense((n, n), torch.float32) + bytes_dense((m, n), torch.float32)
     flops = flops_dense_skew(m, n)
 
     for impl, fn in cases:
-        latency = _time_fn(fn, warmup, iters, device)
+        latency, peak_mem_mib = _time_and_peak_fn(fn, warmup, iters, device)
         if impl == "unpack":
             _append_result(
                 results,
@@ -178,6 +204,7 @@ def bench_dense_skew(m: int, n: int, block_size: int, dtype: torch.dtype, warmup
                 dtype=dtype,
                 impl=impl,
                 latency_ms=latency,
+                peak_mem_mib=peak_mem_mib,
                 flops=0.0,
                 bytes_moved=_unpack_bytes(n, block_size, dtype),
             )
@@ -191,12 +218,34 @@ def bench_dense_skew(m: int, n: int, block_size: int, dtype: torch.dtype, warmup
                 dtype=dtype,
                 impl=impl,
                 latency_ms=latency,
+                peak_mem_mib=peak_mem_mib,
                 flops=flops,
                 bytes_moved=matmul_bytes if impl == "gemm" else (
                     _unpack_bytes(n, block_size, dtype) + matmul_bytes if impl == "baseline" else
                     bytes_skew_packed(n, block_size, dtype) + matmul_bytes
                 ),
             )
+    skew_unpacked = unpack_skew_dense(skew, n, block_size, out_dtype=torch.float32)
+    latency, peak_mem_mib = _time_and_peak_fn(
+        lambda: dense_skew_gemm_baseline(dense, skew_unpacked, out_dtype=dtype),
+        warmup,
+        iters,
+        device,
+    )
+    _append_result(
+        results,
+        op="dense_skew",
+        n=n,
+        k=m,
+        block_size=block_size,
+        dtype=dtype,
+        impl="gemm",
+        latency_ms=latency,
+        peak_mem_mib=peak_mem_mib,
+        flops=flops,
+        bytes_moved=matmul_bytes,
+    )
+    del skew_unpacked
     return results
 
 
@@ -204,8 +253,6 @@ def bench_skew_skew(n: int, block_size: int, dtype: torch.dtype, warmup: int, it
     device = torch.device("cuda")
     lhs = make_random_skew_packed(n, block_size, dtype, device)
     rhs = make_random_skew_packed(n, block_size, dtype, device)
-    lhs_dense = unpack_skew_dense(lhs, n, block_size, out_dtype=torch.float32)
-    rhs_dense = unpack_skew_dense(rhs, n, block_size, out_dtype=torch.float32)
     results: list[BenchResult] = []
 
     def unpack_both() -> None:
@@ -216,13 +263,12 @@ def bench_skew_skew(n: int, block_size: int, dtype: torch.dtype, warmup: int, it
         ("triton", lambda: skew_skew(lhs, rhs, n=n, block_size=block_size, out_dtype=dtype, use_triton=True)),
         ("baseline", lambda: skew_skew_baseline(lhs, rhs, n, block_size, out_dtype=dtype)),
         ("unpack", unpack_both),
-        ("gemm", lambda: skew_skew_gemm_baseline(lhs_dense, rhs_dense, out_dtype=dtype)),
     )
     matmul_bytes = 2 * bytes_dense((n, n), torch.float32) + bytes_dense((n, n), torch.float32)
     flops = flops_skew_skew(n)
 
     for impl, fn in cases:
-        latency = _time_fn(fn, warmup, iters, device)
+        latency, peak_mem_mib = _time_and_peak_fn(fn, warmup, iters, device)
         if impl == "unpack":
             _append_result(
                 results,
@@ -233,6 +279,7 @@ def bench_skew_skew(n: int, block_size: int, dtype: torch.dtype, warmup: int, it
                 dtype=dtype,
                 impl=impl,
                 latency_ms=latency,
+                peak_mem_mib=peak_mem_mib,
                 flops=0.0,
                 bytes_moved=_unpack_bytes(n, block_size, dtype, num_skew=2),
             )
@@ -246,17 +293,40 @@ def bench_skew_skew(n: int, block_size: int, dtype: torch.dtype, warmup: int, it
                 dtype=dtype,
                 impl=impl,
                 latency_ms=latency,
+                peak_mem_mib=peak_mem_mib,
                 flops=flops,
                 bytes_moved=matmul_bytes if impl == "gemm" else (
                     _unpack_bytes(n, block_size, dtype, num_skew=2) + matmul_bytes if impl == "baseline" else
                     2 * bytes_skew_packed(n, block_size, dtype) + matmul_bytes
                 ),
             )
+    lhs_dense = unpack_skew_dense(lhs, n, block_size, out_dtype=torch.float32)
+    rhs_dense = unpack_skew_dense(rhs, n, block_size, out_dtype=torch.float32)
+    latency, peak_mem_mib = _time_and_peak_fn(
+        lambda: skew_skew_gemm_baseline(lhs_dense, rhs_dense, out_dtype=dtype),
+        warmup,
+        iters,
+        device,
+    )
+    _append_result(
+        results,
+        op="skew_skew",
+        n=n,
+        k=n,
+        block_size=block_size,
+        dtype=dtype,
+        impl="gemm",
+        latency_ms=latency,
+        peak_mem_mib=peak_mem_mib,
+        flops=flops,
+        bytes_moved=matmul_bytes,
+    )
+    del lhs_dense, rhs_dense
     return results
 
 
 def print_results(results: list[BenchResult]) -> None:
-    header = f"{'op':12} {'N':>6} {'K':>6} {'B':>4} {'dtype':>7} {'impl':>10} {'ms':>10} {'TFLOP/s':>10} {'GB/s':>10} {'speedup':>8}"
+    header = f"{'op':12} {'N':>6} {'K':>6} {'B':>4} {'dtype':>7} {'impl':>10} {'ms':>10} {'peak MiB':>10} {'TFLOP/s':>10} {'GB/s':>10} {'speedup':>8}"
     print(header)
     print("-" * len(header))
 
@@ -280,7 +350,7 @@ def print_results(results: list[BenchResult]) -> None:
             tflops_str = f"{row.tflops:10.3f}" if row.tflops > 0 else f"{'-':>10}"
             print(
                 f"{row.op:12} {row.n:6d} {row.k:6d} {row.block_size:4d} {row.dtype:>7} {row.impl:>10} "
-                f"{row.latency_ms:10.4f} {tflops_str} {row.gbps:10.3f} {speedup_str:>8}"
+                f"{row.latency_ms:10.4f} {row.peak_mem_mib:10.1f} {tflops_str} {row.gbps:10.3f} {speedup_str:>8}"
             )
 
 
@@ -288,9 +358,9 @@ def write_csv(path: Path, results: list[BenchResult]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["op", "n", "k", "block_size", "dtype", "impl", "latency_ms", "tflops", "gbps"])
+        writer.writerow(["op", "n", "k", "block_size", "dtype", "impl", "latency_ms", "peak_mem_mib", "tflops", "gbps"])
         for row in results:
-            writer.writerow([row.op, row.n, row.k, row.block_size, row.dtype, row.impl, row.latency_ms, row.tflops, row.gbps])
+            writer.writerow([row.op, row.n, row.k, row.block_size, row.dtype, row.impl, row.latency_ms, row.peak_mem_mib, row.tflops, row.gbps])
 
 
 def parse_args() -> argparse.Namespace:

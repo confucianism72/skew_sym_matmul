@@ -77,6 +77,9 @@ python benchmarks/bench_ops.py --op skew_dense --n 512 --block-size 32 --dtype f
 ```
 
 `speedup` is reported for `triton` vs full `baseline`, and for `gemm` vs full `baseline`.
+The table also reports `peak MiB`, measured with `torch.cuda.max_memory_allocated`
+for each implementation independently. The `gemm` row includes the resident
+pre-unpacked dense skew matrix, while `triton` keeps only the packed skew input.
 
 ## Profiling with Nsight Compute
 
