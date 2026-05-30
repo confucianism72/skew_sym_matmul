@@ -2,41 +2,34 @@
 
 Block-compressed skew-symmetric matrix multiplication implemented with Triton.
 
+Forward-only packed operators for memory-efficient optimizer and linear-algebra
+workloads on CUDA. This library is intentionally **not** a general training
+framework: there is no autograd support.
+
 ## Features
 
 - Canonical upper-triangular block storage for an `N x N` skew matrix
-- Three forward-only operators:
+- Four forward-only operators:
   - `skew_dense`: `A_skew @ X_dense`
   - `dense_skew`: `X_dense @ A_skew`
   - `skew_skew`: `A_skew @ B_skew`
-- `dense_pair_skew`: pack `alpha * (A @ B.T - B @ A.T) + beta * C` directly into skew storage
+  - `dense_pair_skew`: pack `alpha * (A @ B.T - B @ A.T) + beta * C` directly
 - Input/output dtypes: `fp32`, `fp16`, `bf16`
 - Internal accumulation in `fp32`
 - PyTorch dense baselines for correctness and speed comparison
 - Benchmark CLI and Nsight Compute profiling scripts
 
-## Layout
-
-Let `NB = N / B`. Stored blocks correspond to block coordinates `(bi, bj)` with `bi <= bj`:
-
-```text
-offset(bi, bj) = bi * NB - bi * (bi - 1) // 2 + (bj - bi)
-```
-
-- Off-diagonal block `(bi, bj)`: stored directly; lower block is `-stored.T`
-- Diagonal block `(bi, bi)`: store the full skew-symmetric `B x B` block with zero diagonal
-
-Packed tensor shape:
-
-```text
-(NB * (NB + 1) // 2, B, B)
-```
-
 ## Install
 
+From a git checkout:
+
 ```bash
+git clone https://github.com/wenhe123/skew_matmul.git
+cd skew_matmul
 pip install -e ".[dev]"
 ```
+
+Requirements: Python >= 3.10, CUDA, PyTorch >= 2.1, Triton >= 3.0.
 
 ## Quick start
 
@@ -56,9 +49,81 @@ b_mat = torch.randn(n, k, device="cuda", dtype=torch.float16)
 out = dense_pair_skew(a, b_mat, block_size=b, out_dtype=torch.float16)
 ```
 
-`dense_pair_skew` accepts logical `(N, K)` inputs. Set `a_transpose=True` or `b_transpose=True`
-when the physical tensor is stored as `(K, N)`. Optional packed `C`, `alpha`, `beta`, and `out`
-let you fuse accumulation and reuse output memory in place.
+## Paper-oriented example
+
+For optimizer-style code that maintains a skew-symmetric state matrix, compare a
+dense `N x N` update with the packed in-place path:
+
+```python
+import torch
+from skew_matmul import dense_pair_skew, num_skew_blocks
+
+n, k, block_size = 4096, 512, 32
+dtype = torch.float16
+alpha, beta = 1.0, 0.99
+
+a = torch.randn(n, k, device="cuda", dtype=dtype)
+b = torch.randn(n, k, device="cuda", dtype=dtype)
+
+# Allocate packed state once; reuse every optimizer step.
+state = torch.zeros(num_skew_blocks(n, block_size), block_size, block_size, device="cuda", dtype=dtype)
+
+# Fused update: alpha * (A @ B.T - B @ A.T) + beta * state
+dense_pair_skew(a, b, state, alpha=alpha, beta=beta, block_size=block_size, out=state)
+```
+
+Naive dense equivalent:
+
+```python
+product = a @ b.transpose(-1, -2)
+update = alpha * (product - product.transpose(-1, -2))
+state_dense = update + beta * state_dense  # state_dense is (N, N)
+```
+
+Run the full memory comparison script:
+
+```bash
+python examples/optimizer_skew_state.py
+```
+
+See also [docs/API.md](docs/API.md) for the complete API reference.
+
+## Layout
+
+Let `NB = N / B`. Stored blocks correspond to block coordinates `(bi, bj)` with `bi <= bj`:
+
+```text
+offset(bi, bj) = bi * NB - bi * (bi - 1) // 2 + (bj - bi)
+```
+
+- Off-diagonal block `(bi, bj)`: stored directly; lower block is `-stored.T`
+- Diagonal block `(bi, bi)`: store the full skew-symmetric `B x B` block with zero diagonal
+
+Packed tensor shape:
+
+```text
+(NB * (NB + 1) // 2, B, B)
+```
+
+## Memory savings
+
+For fp16/bf16/fp32 element size `s`:
+
+| Storage | Bytes |
+|---------|-------|
+| Dense skew `N x N` | `N^2 * s` |
+| Packed skew | `(NB * (NB + 1) / 2) * B^2 * s` |
+
+Example for `N=4096`, `B=32`, fp16:
+
+| Path | Approx. size |
+|------|--------------|
+| Dense state | 32 MiB |
+| Packed state | ~16.5 MiB |
+
+Benchmarks also report `peak MiB` during an update step. The packed Triton path
+avoids materializing dense `N x N` intermediates, which is usually the dominant
+memory win in optimizer loops.
 
 ## Tests
 
@@ -109,8 +174,34 @@ bash scripts/profile_ncu.sh skew_skew 512 32 fp16 512
 
 Reports are written to `profiles/`.
 
-## Notes
+## Limitations
 
-- `N` and `B` must be powers of two, and `N` must be divisible by `B`
-- First version is forward-only; no autograd support yet
-- Benchmarks and profiling use a single GPU
+- CUDA only
+- Forward-only; no autograd
+- `N` and `block_size` must be powers of two, and `N` must be divisible by `block_size`
+- `block_size` defaults to `32` and is chosen manually (no autotune)
+- `dense_pair_skew` optimizes for packed output and peak memory, not raw cuBLAS latency
+
+## Citation
+
+If you use this software in academic work, please cite the repository. Metadata
+is provided in [CITATION.cff](CITATION.cff). Example BibTeX:
+
+```bibtex
+@software{skew_matmul,
+  author = {He Wen},
+  title = {skew-matmul: Block-compressed skew-symmetric matrix multiplication with Triton},
+  url = {https://github.com/wenhe123/skew_matmul},
+  version = {0.1.0},
+  year = {2026},
+  license = {MIT}
+}
+```
+
+## Contact
+
+- He Wen — `wen-h21@mails.tsinghua.edu.cn`, `wenhe.123@bytedance.com`
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

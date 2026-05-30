@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: skew-matmul
+message: >-
+  If you use this software in academic work, please cite it using the metadata
+  below.
+type: software
+license: MIT
+version: 0.1.0
+date-released: 2026-05-30
+authors:
+  - family-names: Wen
+    given-names: He
+    email: wen-h21@mails.tsinghua.edu.cn
+    affiliation: Tsinghua University
+repository-code: "https://github.com/wenhe123/skew_matmul"
+url: "https://github.com/wenhe123/skew_matmul"
+keywords:
+  - skew-symmetric
+  - triton
+  - pytorch
+  - gpu-memory
+  - block-compressed
+abstract: >-
+  Forward-only block-compressed skew-symmetric matrix operators implemented with
+  Triton for memory-efficient optimizer and linear-algebra workloads on CUDA.
