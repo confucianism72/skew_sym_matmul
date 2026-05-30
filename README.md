@@ -1,0 +1,91 @@
+# skew-matmul
+
+Block-compressed skew-symmetric matrix multiplication implemented with Triton.
+
+## Features
+
+- Canonical upper-triangular block storage for an `N x N` skew matrix
+- Three forward-only operators:
+  - `skew_dense`: `A_skew @ X_dense`
+  - `dense_skew`: `X_dense @ A_skew`
+  - `skew_skew`: `A_skew @ B_skew`
+- Input/output dtypes: `fp32`, `fp16`, `bf16`
+- Internal accumulation in `fp32`
+- PyTorch dense baselines for correctness and speed comparison
+- Benchmark CLI and Nsight Compute profiling scripts
+
+## Layout
+
+Let `NB = N / B`. Stored blocks correspond to block coordinates `(bi, bj)` with `bi <= bj`:
+
+```text
+offset(bi, bj) = bi * NB - bi * (bi - 1) // 2 + (bj - bi)
+```
+
+- Off-diagonal block `(bi, bj)`: stored directly; lower block is `-stored.T`
+- Diagonal block `(bi, bi)`: store strict upper triangle; dense block is `stored - stored.T`
+
+Packed tensor shape:
+
+```text
+(NB * (NB + 1) // 2, B, B)
+```
+
+## Install
+
+```bash
+pip install -e ".[dev]"
+```
+
+## Quick start
+
+```python
+import torch
+from skew_matmul import pack_skew_dense, skew_dense
+
+n, b, k = 512, 32, 512
+dense_skew = torch.randn(n, n, device="cuda")
+dense_skew = dense_skew - dense_skew.T
+packed = pack_skew_dense(dense_skew, b)
+x = torch.randn(n, k, device="cuda", dtype=torch.float16)
+y = skew_dense(packed, x, block_size=b, out_dtype=torch.float16)
+```
+
+## Tests
+
+```bash
+pytest -q
+```
+
+## Benchmarks
+
+```bash
+python benchmarks/bench_ops.py --op all --n 256 512 1024 --block-size 32 64 --dtype fp16
+python benchmarks/bench_ops.py --op skew_dense --n 4096 --k 4096 --block-size 64 --dtype fp16 --csv profiles/bench.csv
+```
+
+The benchmark compares Triton kernels against dense PyTorch baselines that unpack the compressed skew matrix first.
+
+## Profiling with Nsight Compute
+
+Install locally into `tools/ncu/`:
+
+```bash
+bash scripts/install_ncu.sh
+```
+
+Profile one operator/shape:
+
+```bash
+bash scripts/profile_ncu.sh skew_dense 512 32 fp16 512
+bash scripts/profile_ncu.sh dense_skew 1024 64 bf16 1024
+bash scripts/profile_ncu.sh skew_skew 512 32 fp16 512
+```
+
+Reports are written to `profiles/`.
+
+## Notes
+
+- `N` and `B` must be powers of two, and `N` must be divisible by `B`
+- First version is forward-only; no autograd support yet
+- Benchmarks and profiling use a single GPU
