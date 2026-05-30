@@ -28,7 +28,8 @@ def _dense_pair_f(
 ) -> torch.Tensor:
     a_logical = _as_logical_dense(a, a_transpose).to(torch.float32)
     b_logical = _as_logical_dense(b, b_transpose).to(torch.float32)
-    return a_logical @ b_logical.transpose(-1, -2) - b_logical @ a_logical.transpose(-1, -2)
+    product = a_logical @ b_logical.transpose(-1, -2)
+    return product - product.transpose(-1, -2)
 
 
 def dense_pair_only_baseline(

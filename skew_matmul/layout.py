@@ -115,7 +115,7 @@ def flops_skew_skew(n: int) -> float:
 
 
 def flops_dense_pair_skew(n: int, k: int) -> float:
-    return 4.0 * n * n * k
+    return 2.0 * n * n * k
 
 
 def bytes_skew_packed(n: int, block_size: int, dtype: torch.dtype) -> int:
